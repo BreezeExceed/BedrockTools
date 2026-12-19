@@ -13,15 +13,27 @@
 namespace bedrocktools::launcher {
 namespace {
 
-constexpr const char* moduleId = "bedrocktools.Freelook";
-constexpr const char* buttonId = "bedrocktools.Freelook.Button";
-constexpr const char* positionKey = "external_button:bedrocktools.Freelook.Button";
+// Every module that has an on-screen overlay button managed through the launcher.
+struct Target {
+    const char* moduleId;
+    const char* buttonId;
+    const char* positionKey;
+    float defaultOffsetX;   // dp from the screen centre
+    float defaultOffsetY;
+    bool releaseOnMenus;    // release the button when the HUD closes / a menu opens
+    bool activateOnShow;    // press the button once when it first appears (module starts "on")
+    std::atomic_bool visible{false};
+    std::atomic_bool reset{false};
+    std::atomic<float> opacity{1.0f};
+};
+enum TargetIndex { FreelookTarget = 0, EagleEyeTarget = 1 };
+Target targets[] = {
+    {"bedrocktools.Freelook", "bedrocktools.Freelook.Button", "external_button:bedrocktools.Freelook.Button", 38.0f, -26.0f, true, false},
+    {"bedrocktools.EagleEye", "bedrocktools.EagleEye.Button", "external_button:bedrocktools.EagleEye.Button", 38.0f, 34.0f, false, false},
+};
 JavaVM* javaVm = nullptr;
 std::atomic_bool ready{false};
 std::atomic_bool queued{false};
-std::atomic_bool visible{false};
-std::atomic<float> opacity{1.0f};
-std::atomic_bool reset{false};
 std::mutex initializationMutex;
 std::atomic<std::int64_t> nextPoll{0};
 
@@ -126,7 +138,7 @@ public:
         if (env) {
             if (env->ExceptionCheck()) {
                 env->ExceptionClear();
-                pl::log::Logger::getOrCreate("BedrockTools").error("Freelook overlay bridge Java call failed");
+                pl::log::Logger::getOrCreate("BedrockTools").error("Overlay bridge Java call failed");
             }
             env->PopLocalFrame(nullptr);
         }
@@ -137,12 +149,80 @@ private:
     bool mAttached = false;
 };
 
-void JNICALL runTask(JNIEnv* env, jobject) {
-    auto* mod = ModuleRegistry::get().find(moduleId);
-    if (!mod) {
-        queued.store(false, std::memory_order_release);
-        return;
+void refreshTarget(JNIEnv* env, Java& java, jobject manager, jobject activity, jobject preferences, Target& target) {
+    auto* mod = ModuleRegistry::get().find(target.moduleId);
+    if (!mod) return;
+    auto module = env->NewStringUTF(target.moduleId);
+    auto button = env->NewStringUTF(target.buttonId);
+    auto position = env->NewStringUTF(target.positionKey);
+    auto map = env->GetObjectField(manager, api.buttons);
+    auto overlay = java.object(map, api.mapGet, button);
+    const bool enabled = java.boolean(preferences, api.resolveEnabled,
+        module, static_cast<jboolean>(mod->masterEnabled));
+    if (enabled != mod->masterEnabled) pl::modmenu::setModuleEnabled(target.moduleId, enabled);
+    const bool show = target.visible.load(std::memory_order_acquire);
+    if (!show) {
+        if (overlay) java.call(manager, api.toggle, module, JNI_FALSE);
+    } else {
+        const auto missing = std::numeric_limits<jint>::min();
+        const auto x = java.integer(preferences, api.getX, position, missing);
+        const auto y = java.integer(preferences, api.getY, position, missing);
+        if (x == missing || y == missing) {
+            auto resources = java.object(activity, api.resources);
+            auto metrics = java.object(resources, api.metrics);
+            const auto width = env->GetIntField(metrics, api.width);
+            const auto height = env->GetIntField(metrics, api.height);
+            const auto density = env->GetFloatField(metrics, api.density);
+            const int size = static_cast<int>(52 * density);
+            const int defaultX = std::clamp(width / 2 + static_cast<int>(target.defaultOffsetX * density),
+                0, std::max(0, width - size));
+            const int defaultY = std::clamp(height / 2 + static_cast<int>(target.defaultOffsetY * density),
+                0, std::max(0, height - size));
+            java.call(preferences, api.setPosition, position,
+                x == missing ? defaultX : x, y == missing ? defaultY : y);
+            if (overlay) {
+                java.call(manager, api.toggle, module, JNI_FALSE);
+                overlay = nullptr;
+            }
+        }
+        if (!overlay) {
+            java.call(manager, api.toggle, module, JNI_TRUE);
+            java.call(manager, api.refreshVisibility);
+            overlay = java.object(map, api.mapGet, button);
+            if (target.activateOnShow && overlay && !env->GetBooleanField(overlay, api.active)) {
+                java.call(overlay, api.click);
+            }
+        }
     }
+    bool clear = target.reset.exchange(false, std::memory_order_acq_rel) ||
+        env->GetBooleanField(manager, api.editor);
+    if (target.releaseOnMenus) {
+        clear = clear ||
+            !java.staticBoolean(api.input, api.hudOpen) ||
+            java.staticBoolean(api.input, api.menuOpen) ||
+            java.staticBoolean(api.input, api.pauseOpen);
+    }
+    if (overlay && clear && env->GetBooleanField(overlay, api.active)) {
+        java.call(overlay, api.click);
+    }
+    if (overlay) {
+        auto view = env->GetObjectField(overlay, api.overlayView);
+        if (view) {
+            const bool hasIcon = env->GetBooleanField(overlay, api.iconVisible);
+            const bool editing = env->GetBooleanField(manager, api.editor);
+            java.call(view, api.setPadding, 0, 0, 0, 0);
+            java.call(view, api.setAlpha,
+                static_cast<jfloat>(editing ? 1.0f : target.opacity.load(std::memory_order_relaxed)));
+            if (!hasIcon && !editing) {
+                const bool active = env->GetBooleanField(overlay, api.active);
+                java.call(view, api.setBackgroundColor,
+                    static_cast<jint>(active ? 0xFFC6C6C6u : 0xFF8B8B8Bu));
+            }
+        }
+    }
+}
+
+void JNICALL runTask(JNIEnv* env, jobject) {
     if (env->PushLocalFrame(32) != JNI_OK) {
         env->ExceptionClear();
         queued.store(false, std::memory_order_release);
@@ -156,73 +236,25 @@ void JNICALL runTask(JNIEnv* env, jobject) {
             if (activity && !java.boolean(activity, api.finishing) &&
                 !java.boolean(activity, api.destroyed)) {
                 auto preferences = java.staticObject(api.preferences, api.preferencesInstance, activity);
-                auto module = env->NewStringUTF(moduleId);
-                auto button = env->NewStringUTF(buttonId);
-                auto position = env->NewStringUTF(positionKey);
-                auto map = env->GetObjectField(manager, api.buttons);
-                auto overlay = java.object(map, api.mapGet, button);
-                const bool enabled = java.boolean(preferences, api.resolveEnabled,
-                    module, static_cast<jboolean>(mod->masterEnabled));
-                if (enabled != mod->masterEnabled) pl::modmenu::setModuleEnabled(moduleId, enabled);
-                const bool show = visible.load(std::memory_order_acquire);
-                if (!show) {
-                    if (overlay) java.call(manager, api.toggle, module, JNI_FALSE);
-                } else {
-                    const auto missing = std::numeric_limits<jint>::min();
-                    const auto x = java.integer(preferences, api.getX, position, missing);
-                    const auto y = java.integer(preferences, api.getY, position, missing);
-                    if (x == missing || y == missing) {
-                        auto resources = java.object(activity, api.resources);
-                        auto metrics = java.object(resources, api.metrics);
-                        const auto width = env->GetIntField(metrics, api.width);
-                        const auto height = env->GetIntField(metrics, api.height);
-                        const auto density = env->GetFloatField(metrics, api.density);
-                        const int size = static_cast<int>(52 * density);
-                        const int defaultX = std::clamp(width / 2 + static_cast<int>(38 * density),
-                            0, std::max(0, width - size));
-                        const int defaultY = std::clamp(height / 2 - static_cast<int>(26 * density),
-                            0, std::max(0, height - size));
-                        java.call(preferences, api.setPosition, position,
-                            x == missing ? defaultX : x, y == missing ? defaultY : y);
-                        if (overlay) {
-                            java.call(manager, api.toggle, module, JNI_FALSE);
-                            overlay = nullptr;
-                        }
+                for (auto& target : targets) {
+                    // Each target gets its own local-reference frame.
+                    if (env->PushLocalFrame(32) != JNI_OK) {
+                        env->ExceptionClear();
+                        continue;
                     }
-                    if (!overlay) {
-                        java.call(manager, api.toggle, module, JNI_TRUE);
-                        java.call(manager, api.refreshVisibility);
-                        overlay = java.object(map, api.mapGet, button);
+                    try {
+                        refreshTarget(env, java, manager, activity, preferences, target);
+                    } catch (const JavaFailure&) {
+                        env->ExceptionClear();
+                        pl::log::Logger::getOrCreate("BedrockTools").error("Overlay refresh failed for {}", target.moduleId);
                     }
-                }
-                const bool clear = reset.exchange(false, std::memory_order_acq_rel) ||
-                    env->GetBooleanField(manager, api.editor) ||
-                    !java.staticBoolean(api.input, api.hudOpen) ||
-                    java.staticBoolean(api.input, api.menuOpen) ||
-                    java.staticBoolean(api.input, api.pauseOpen);
-                if (overlay && clear && env->GetBooleanField(overlay, api.active)) {
-                    java.call(overlay, api.click);
-                }
-                if (overlay) {
-                    auto view = env->GetObjectField(overlay, api.overlayView);
-                    if (view) {
-                        const bool hasIcon = env->GetBooleanField(overlay, api.iconVisible);
-                        const bool editing = env->GetBooleanField(manager, api.editor);
-                        java.call(view, api.setPadding, 0, 0, 0, 0);
-                        java.call(view, api.setAlpha,
-                            static_cast<jfloat>(editing ? 1.0f : opacity.load(std::memory_order_relaxed)));
-                        if (!hasIcon && !editing) {
-                            const bool active = env->GetBooleanField(overlay, api.active);
-                            java.call(view, api.setBackgroundColor,
-                                static_cast<jint>(active ? 0xFFC6C6C6u : 0xFF8B8B8Bu));
-                        }
-                    }
+                    env->PopLocalFrame(nullptr);
                 }
             }
         }
     } catch (const JavaFailure&) {
         env->ExceptionClear();
-        pl::log::Logger::getOrCreate("BedrockTools").error("Freelook overlay refresh failed");
+        pl::log::Logger::getOrCreate("BedrockTools").error("Overlay refresh failed");
     }
     env->PopLocalFrame(nullptr);
     queued.store(false, std::memory_order_release);
@@ -341,16 +373,26 @@ void initializeOverlayBridge(JavaVM* vm) {
 }
 
 void setFreelookOverlayVisible(bool value) {
-    visible.store(value, std::memory_order_release);
+    targets[FreelookTarget].visible.store(value, std::memory_order_release);
     postTask();
 }
 
 void setFreelookOverlayOpacity(float value) {
-    if (opacity.exchange(value, std::memory_order_relaxed) != value) postTask();
+    if (targets[FreelookTarget].opacity.exchange(value, std::memory_order_relaxed) != value) postTask();
 }
 
 void resetFreelookOverlay() {
-    reset.store(true, std::memory_order_release);
+    targets[FreelookTarget].reset.store(true, std::memory_order_release);
+    postTask();
+}
+
+void setEagleEyeOverlayVisible(bool value) {
+    targets[EagleEyeTarget].visible.store(value, std::memory_order_release);
+    postTask();
+}
+
+void resetEagleEyeOverlay() {
+    targets[EagleEyeTarget].reset.store(true, std::memory_order_release);
     postTask();
 }
 
