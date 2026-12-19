@@ -88,9 +88,6 @@ bool shouldHide(std::string_view rawName) {
         || name == "soul_sand" || name == "soul_soil") {
         return true;
     }
-    if (name == "sand" || name == "red_sand" || name == "gravel") {
-        return true;
-    }
     return false;
 }
 
