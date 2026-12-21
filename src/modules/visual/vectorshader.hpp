@@ -4,6 +4,10 @@
 #include <atomic>
 #include <memory>
 
+// Ore Glow draws between these two calls into a mask; the shader then runs only inside it.
+bool vectorMaskBegin();
+void vectorMaskEnd();
+
 class VectorShaderModule : public Module {
 public:
     VectorShaderModule();
@@ -16,6 +20,8 @@ public:
     void loadConfig(const nlohmann::json& j) override;
     void saveConfig(nlohmann::json& j) override;
     void beforeClear(unsigned int mask);
+    bool maskBegin();
+    void maskEnd();
 
 private:
     struct State;

@@ -38,6 +38,7 @@
 #include "hud/combocounter.hpp"
 #include "visual/chunkborder.hpp"
 #include "visual/hitbox.hpp"
+#include "visual/oreoutline.hpp"
 #include "visual/vectorshader.hpp"
 #include "visual/zoom.hpp"
 #include "visual/freelook.hpp"
@@ -132,6 +133,7 @@ void registerAllModules() {
     registry.emplace<TablistModule>();
     registry.emplace<ChunkBorderModule>();
     registry.emplace<HitboxModule>();
+    registry.emplace<OreOutlineModule>();
     registry.emplace<VectorShaderModule>();
     registry.emplace<ZoomModule>();
     registry.emplace<FreelookModule>();
