@@ -53,8 +53,6 @@ struct GlState {
     GLint texture0 = 0;
     GLint sampler0 = 0;
     GLint unpackBuffer = 0;
-    GLint texture1 = 0;
-    GLint sampler1 = 0;
     std::array<GLboolean, 6> capabilities{};
     static constexpr std::array<GLenum, 6> names{
         GL_BLEND, GL_DEPTH_TEST, GL_STENCIL_TEST, GL_CULL_FACE, GL_SCISSOR_TEST, GL_RASTERIZER_DISCARD};
@@ -72,9 +70,6 @@ struct GlState {
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture0);
         glGetIntegerv(GL_SAMPLER_BINDING, &sampler0);
         glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpackBuffer);
-        glActiveTexture(GL_TEXTURE1);
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture1);
-        glGetIntegerv(GL_SAMPLER_BINDING, &sampler1);
         glActiveTexture(activeTexture);
     }
 
@@ -86,9 +81,6 @@ struct GlState {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, texture0);
         glBindSampler(0, sampler0);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, texture1);
-        glBindSampler(1, sampler1);
         glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpackBuffer);
         glActiveTexture(activeTexture);
         glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
@@ -123,7 +115,6 @@ precision highp sampler2D;
 in vec2 uv;
 layout(location = 0) out vec4 result;
 uniform sampler2D scene;
-uniform sampler2D oreMask;
 uniform vec2 sceneSize;
 uniform vec3 glowColor;
 uniform float edgeStrength;
@@ -135,8 +126,6 @@ float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 
 void main() {
     vec2 texel = 1.0 / sceneSize;
-    vec4 ore = texture(oreMask, uv);
-    if (ore.a < 0.5) { result = vec4(texture(scene, uv).rgb, 1.0); return; }  // world stays normal
     float tl = luma(texture(scene, uv + texel * vec2(-1.0,  1.0)).rgb);
     float tc = luma(texture(scene, uv + texel * vec2( 0.0,  1.0)).rgb);
     float tr = luma(texture(scene, uv + texel * vec2( 1.0,  1.0)).rgb);
@@ -152,11 +141,7 @@ void main() {
 
     vec3 original = texture(scene, uv).rgb;
     vec3 background = original * backgroundMix;
-    // Outline where the mask ends, so each ore is visible even on a flat surface.
-    float inside = min(min(texture(oreMask, uv + texel * vec2(3.0, 0.0)).a, texture(oreMask, uv - texel * vec2(3.0, 0.0)).a),
-                       min(texture(oreMask, uv + texel * vec2(0.0, 3.0)).a, texture(oreMask, uv - texel * vec2(0.0, 3.0)).a));
-    vec3 lines = ore.rgb * max(edge, 1.0 - step(0.5, inside));
-    background = mix(background, ore.rgb, 0.25);
+    vec3 lines = glowColor * edge;
 
     float scan = 0.65 + 0.35 * sin(uv.y * sceneSize.y * 3.14159265 + time * 4.0);
     lines *= mix(1.0, scan, scanlineStrength);
@@ -252,12 +237,6 @@ struct VectorShaderModule::State {
     GLuint sceneFramebuffer = 0;
     GLuint vao = 0;
     GLuint shaderProgram = 0;
-    GLuint maskTexture = 0;
-    GLuint maskFramebuffer = 0;
-    int maskWidth = 0;
-    int maskHeight = 0;
-    bool maskReady = false;
-    GLint maskPrevious = 0;
     GLint uScene = -1, uSceneSize = -1, uGlow = -1, uEdge = -1, uScanline = -1, uBackground = -1, uTime = -1;
     int width = 0;
     int height = 0;
@@ -275,17 +254,12 @@ struct VectorShaderModule::State {
         if (sceneFramebuffer) glDeleteFramebuffers(1, &sceneFramebuffer);
         if (vao) glDeleteVertexArrays(1, &vao);
         if (shaderProgram) glDeleteProgram(shaderProgram);
-        if (maskTexture) glDeleteTextures(1, &maskTexture);
-        if (maskFramebuffer) glDeleteFramebuffers(1, &maskFramebuffer);
         forget();
     }
 
     void forget() {
         sceneTexture = sceneFramebuffer = vao = shaderProgram = 0;
         width = height = 0;
-        maskTexture = maskFramebuffer = 0;
-        maskWidth = maskHeight = 0;
-        maskReady = false;
         failed = false;
     }
 
@@ -304,7 +278,6 @@ struct VectorShaderModule::State {
         uBackground = glGetUniformLocation(shaderProgram, "backgroundMix");
         uTime = glGetUniformLocation(shaderProgram, "time");
         glUniform1i(uScene, 0);
-        glUniform1i(glGetUniformLocation(shaderProgram, "oreMask"), 1);
         start = Clock::now();
         return glGetError() == GL_NO_ERROR;
     }
@@ -442,7 +415,6 @@ void VectorShaderModule::beforeClear(unsigned int mask) {
         return;
     }
     if (!state.sceneStarted || state.processed || framebuffer != state.worldFramebuffer) return;
-    if (!state.maskReady) return;  // no ore drawn yet, leave the frame alone
     GLint sceneProgram = 0;
     glGetIntegerv(GL_CURRENT_PROGRAM, &sceneProgram);
     if (!sceneProgram || sceneProgram == state.sceneStartProgram) return;
@@ -482,60 +454,8 @@ void VectorShaderModule::beforeClear(unsigned int mask) {
     glUniform1f(state.uScanline, m_scanlineStrength.load(std::memory_order_relaxed));
     glUniform1f(state.uBackground, m_backgroundMix.load(std::memory_order_relaxed));
     glUniform1f(state.uTime, std::chrono::duration<float>(Clock::now() - state.start).count());
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, state.maskTexture);
-    glBindSampler(1, 0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
-    state.maskReady = false;
 }
-
-bool VectorShaderModule::maskBegin() {
-    auto& state = *m_state;
-    if (!m_active.load(std::memory_order_acquire) || state.context == EGL_NO_CONTEXT ||
-        eglGetCurrentContext() != state.context) return false;
-    GLint viewport[4]{};
-    glGetIntegerv(GL_VIEWPORT, viewport);
-    if (viewport[2] < 64 || viewport[3] < 64) return false;
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &state.maskPrevious);
-    if (!state.maskTexture || state.maskWidth != viewport[2] || state.maskHeight != viewport[3]) {
-        GLint active = 0, bound = 0, unpack = 0;
-        glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
-        glActiveTexture(GL_TEXTURE0);
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
-        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-        if (state.maskTexture) glDeleteTextures(1, &state.maskTexture);
-        state.maskTexture = makeSceneTexture(viewport[2], viewport[3]);
-        glBindTexture(GL_TEXTURE_2D, bound);
-        glActiveTexture(active);
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack);
-        if (!state.maskFramebuffer) glGenFramebuffers(1, &state.maskFramebuffer);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state.maskFramebuffer);
-        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, state.maskTexture, 0);
-        state.maskWidth = viewport[2];
-        state.maskHeight = viewport[3];
-        state.maskReady = false;
-    }
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state.maskFramebuffer);
-    if (!state.maskReady) {
-        const GLfloat zero[4]{};
-        const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
-        glDisable(GL_SCISSOR_TEST);
-        processing = true;
-        glClearBufferfv(GL_COLOR, 0, zero);
-        processing = false;
-        if (scissor) glEnable(GL_SCISSOR_TEST);
-        state.maskReady = true;
-    }
-    return true;
-}
-
-void VectorShaderModule::maskEnd() {
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_state->maskPrevious);
-}
-
-bool vectorMaskBegin() { return instance && instance->maskBegin(); }
-void vectorMaskEnd() { if (instance) instance->maskEnd(); }
 
 void VectorShaderModule::onMenuRegistered() {
     using namespace pl::modmenu;

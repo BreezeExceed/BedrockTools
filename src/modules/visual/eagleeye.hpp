@@ -13,6 +13,12 @@ public:
     void onDisable() override;
     void onFrame() override;
     void onMenuRegistered() override;
+    void loadConfig(const nlohmann::json& j) override;
+    void saveConfig(nlohmann::json& j) override;
+
+    bool oreHighlight = true;     // outline ores with coloured boxes
+    int oreRange = 48;            // blocks
+    float oreThickness = 3.0f;    // line thickness of the boxes
 
 private:
     bool m_hooked = false;

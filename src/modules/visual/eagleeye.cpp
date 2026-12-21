@@ -1,6 +1,9 @@
 #include "eagleeye.hpp"
 #include "core/TerrainBuild.hpp"
 #include "core/memory/Hooks.hpp"
+#include "core/WorldRenderPass.hpp"
+#include "core/RenderState.hpp"
+#include <bedrocktools/sdk/Offsets.hpp>
 
 #include <bedrocktools/sdk/Memory.hpp>
 #include <bedrocktools/sdk/Types.hpp>
@@ -11,12 +14,17 @@
 #include <pl/ModMenu.hpp>
 
 #include <android/log.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 #include <string_view>
 
 namespace {
@@ -162,6 +170,219 @@ void* genericGetBlockDetour(void* region, const BlockPosRaw& pos) {
     return const_cast<void*>(filterBlock(block, true));
 }
 
+// ---------------------------------------------------------------------------
+// Ore highlight. While chunks are meshed every ore position is remembered; each
+// frame the nearest ones are outlined with thick coloured boxes, so ores stay
+// easy to spot from far away.
+// ---------------------------------------------------------------------------
+std::atomic_bool g_oreHighlight{true};
+std::atomic_int g_oreRange{48};
+std::atomic<float> g_oreThickness{3.0f};
+
+struct OreEntry {
+    int x, y, z;
+    std::uint32_t color;  // 0xAARRGGBB
+};
+std::mutex g_oreMutex;
+std::unordered_map<std::uint64_t, OreEntry> g_ores;
+constexpr std::size_t kMaxOres = 20000;
+constexpr std::size_t kMaxDrawnOres = 80;
+constexpr std::size_t kLinesPerBatch = 512;
+
+std::uint64_t orePackKey(int x, int y, int z) {
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x) & 0x3FFFFFF) << 38) |
+           (static_cast<std::uint64_t>(static_cast<std::uint32_t>(z) & 0x3FFFFFF) << 12) |
+           (static_cast<std::uint64_t>(static_cast<std::uint32_t>(y + 2048) & 0xFFF));
+}
+
+// 0 = not an ore.
+std::uint32_t oreColor(std::string_view fullName) {
+    const auto name = stripNamespace(fullName);
+    if (!(name.ends_with("_ore") || name == "ancient_debris")) return 0;
+    const auto has = [&](std::string_view part) { return name.find(part) != std::string_view::npos; };
+    if (has("diamond")) return 0xFF40E8FF;
+    if (has("emerald")) return 0xFF30FF60;
+    if (has("gold")) return 0xFFFFD700;
+    if (has("iron")) return 0xFFFFC890;
+    if (has("coal")) return 0xFFC0C0C0;
+    if (has("redstone")) return 0xFFFF2020;
+    if (has("lapis")) return 0xFF3C5AFF;
+    if (has("copper")) return 0xFFFF8040;
+    if (has("quartz")) return 0xFFFFFFFF;
+    if (has("debris")) return 0xFFC07038;
+    return 0xFFFF40FF;
+}
+
+void recordOre(std::string_view name, const void* position) {
+    if (!position) return;
+    const std::uint32_t color = oreColor(name);
+    if (!color) return;
+    const auto* pos = static_cast<const BlockPosRaw*>(position);
+    // Sanity check, in case the pointer is not a BlockPos after all.
+    if (pos->x < -30000000 || pos->x > 30000000 || pos->z < -30000000 || pos->z > 30000000 ||
+        pos->y < -128 || pos->y > 512) return;
+    const std::uint64_t key = orePackKey(pos->x, pos->y, pos->z);
+    const std::lock_guard lock(g_oreMutex);
+    if (g_ores.size() >= kMaxOres && g_ores.find(key) == g_ores.end()) return;
+    g_ores[key] = OreEntry{pos->x, pos->y, pos->z, color};
+}
+
+void clearOres() {
+    const std::lock_guard lock(g_oreMutex);
+    g_ores.clear();
+}
+
+using TessBeginFn = void (*)(void*, void*, int, int, int);
+using TessColorFn = void (*)(void*, float, float, float, float);
+using TessVertexFn = void (*)(void*, float, float, float);
+using RenderMeshFn = void (*)(void*, void*, void*, char*);
+TessBeginFn g_tessBegin = nullptr;
+TessColorFn g_tessColor = nullptr;
+TessVertexFn g_tessVertex = nullptr;
+RenderMeshFn g_renderMesh = nullptr;
+
+bool resolveDrawFunctions() {
+    using bedrocktools::memory::SignatureId;
+    if (!g_tessBegin) g_tessBegin = reinterpret_cast<TessBeginFn>(bedrocktools::memory::resolve(SignatureId::TessellatorBegin));
+    if (!g_tessColor) g_tessColor = reinterpret_cast<TessColorFn>(bedrocktools::memory::resolve(SignatureId::TessellatorColor));
+    if (!g_tessVertex) g_tessVertex = reinterpret_cast<TessVertexFn>(bedrocktools::memory::resolve(SignatureId::TessellatorVertex));
+    if (!g_renderMesh) g_renderMesh = reinterpret_cast<RenderMeshFn>(bedrocktools::memory::resolve(SignatureId::MeshHelpersRenderMeshImmediately2));
+    return g_tessBegin && g_tessColor && g_tessVertex && g_renderMesh;
+}
+
+float& vecComponent(bedrocktools::sdk::Vec3& v, int index) {
+    return index == 0 ? v.x : (index == 1 ? v.y : v.z);
+}
+
+void renderOreOverlay(void* levelRenderer, void* screenContext) {
+    if (!g_enabled.load(std::memory_order_relaxed) || !g_oreHighlight.load(std::memory_order_relaxed)) return;
+    if (!levelRenderer || !screenContext || reinterpret_cast<uintptr_t>(screenContext) < 0x1000) return;
+    if (!g_tessBegin || !g_tessColor || !g_tessVertex || !g_renderMesh) return;
+
+    const uintptr_t tessellatorPtr = *reinterpret_cast<uintptr_t*>(
+        reinterpret_cast<uintptr_t>(screenContext) + bedrocktools::sdk::offsets::ScreenContext::mTessellator);
+    if (tessellatorPtr < 0x1000) return;
+    void* tessellator = reinterpret_cast<void*>(tessellatorPtr);
+
+    const uintptr_t lrpPtr = *reinterpret_cast<uintptr_t*>(
+        reinterpret_cast<uintptr_t>(levelRenderer) + bedrocktools::sdk::offsets::LevelRenderer::mLevelRendererPlayer);
+    if (lrpPtr < 0x1000) return;
+    const float camX = *reinterpret_cast<float*>(lrpPtr + bedrocktools::sdk::offsets::LevelRendererPlayer::mCamPos);
+    const float camY = *reinterpret_cast<float*>(lrpPtr + bedrocktools::sdk::offsets::LevelRendererPlayer::mCamPos + 4);
+    const float camZ = *reinterpret_cast<float*>(lrpPtr + bedrocktools::sdk::offsets::LevelRendererPlayer::mCamPos + 8);
+
+    auto* material = bedrocktools::core::selectionBoxMaterial(reinterpret_cast<void*>(lrpPtr));
+    if (!material) return;
+
+    // The nearest ores within range.
+    const float range = static_cast<float>(g_oreRange.load(std::memory_order_relaxed));
+    const float rangeSq = range * range;
+    struct Near { float distSq; OreEntry ore; };
+    std::vector<Near> nearby;
+    {
+        const std::lock_guard lock(g_oreMutex);
+        for (const auto& [key, ore] : g_ores) {
+            const float dx = ore.x + 0.5f - camX, dy = ore.y + 0.5f - camY, dz = ore.z + 0.5f - camZ;
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq <= rangeSq) nearby.push_back({distSq, ore});
+        }
+    }
+    const auto byDistance = [](const Near& a, const Near& b) { return a.distSq < b.distSq; };
+    if (nearby.size() > kMaxDrawnOres) {
+        std::nth_element(nearby.begin(), nearby.begin() + kMaxDrawnOres, nearby.end(), byDistance);
+        nearby.resize(kMaxDrawnOres);
+    }
+    std::sort(nearby.begin(), nearby.end(), byDistance);
+
+    // Drop ores that were mined / replaced: a few are re-checked every frame.
+    static std::size_t checkCursor = 0;
+    auto* client = bedrocktools::sdk::ClientInstance::current();
+    void* region = client ? client->region() : nullptr;
+    if (region && g_genericGetBlockOriginal && !nearby.empty()) {
+        for (int i = 0; i < 8; ++i) {
+            const std::size_t index = checkCursor++ % nearby.size();
+            const OreEntry& ore = nearby[index].ore;
+            const BlockPosRaw pos{ore.x, ore.y, ore.z};
+            const void* block = g_genericGetBlockOriginal(region, pos);
+            if (!block) continue;
+            const auto name = static_cast<const bedrocktools::sdk::Block*>(block)->fullNameView();
+            if (name.empty() || name.size() > 256 || oreColor(name) != 0) continue;
+            const std::lock_guard lock(g_oreMutex);
+            g_ores.erase(orePackKey(ore.x, ore.y, ore.z));
+            nearby[index].ore.color = 0;  // not drawn this frame
+        }
+    }
+
+    bedrocktools::core::ScopedShaderColor shaderColor(screenContext);
+    if (!shaderColor) return;
+
+    using bedrocktools::sdk::Vec3;
+    struct Line { Vec3 first; Vec3 second; std::uint32_t color; };
+    std::array<Line, kLinesPerBatch> lines;
+    std::size_t lineCount = 0;
+
+    const auto flush = [&] {
+        if (!lineCount) return;
+        g_tessBegin(tessellator, nullptr, 4, static_cast<int>(lineCount * 2), 0);
+        std::uint32_t previousColor = 0;
+        for (std::size_t i = 0; i < lineCount; ++i) {
+            const auto& [first, second, color] = lines[i];
+            if (i == 0 || color != previousColor) {
+                g_tessColor(tessellator, ((color >> 16) & 0xFF) / 255.0f, ((color >> 8) & 0xFF) / 255.0f,
+                            (color & 0xFF) / 255.0f, ((color >> 24) & 0xFF) / 255.0f);
+                previousColor = color;
+            }
+            g_tessVertex(tessellator, first.x - camX, first.y - camY, first.z - camZ);
+            g_tessVertex(tessellator, second.x - camX, second.y - camY, second.z - camZ);
+        }
+        alignas(8) char meshData[bedrocktools::sdk::offsets::OverlayMesh::RenderMeshDataSize]{};
+        g_renderMesh(screenContext, tessellator, material, meshData);
+        lineCount = 0;
+    };
+    const auto addLine = [&](Vec3 a, Vec3 b, std::uint32_t color) {
+        if (lineCount == lines.size()) flush();
+        lines[lineCount++] = {a, b, color};
+    };
+
+    const float thickness = g_oreThickness.load(std::memory_order_relaxed);
+    for (const auto& entry : nearby) {
+        const OreEntry& ore = entry.ore;
+        if (!ore.color) continue;
+        // Thickness grows a little with distance so far ores stay visible. Each box
+        // edge is drawn as 4 parallel lines around the real edge (a thick beam).
+        const float dist = std::sqrt(entry.distSq);
+        const float t = thickness <= 0.0f ? 0.0f : std::min(0.14f, thickness * 0.008f * (1.0f + dist / 12.0f));
+        constexpr float pad = 0.002f;
+        const float lo[3] = {ore.x - pad, ore.y - pad, ore.z - pad};
+        const float hi[3] = {ore.x + 1.0f + pad, ore.y + 1.0f + pad, ore.z + 1.0f + pad};
+        for (int axis = 0; axis < 3; ++axis) {
+            const int p = (axis + 1) % 3, q = (axis + 2) % 3;
+            for (int cp = 0; cp < 2; ++cp) {
+                for (int cq = 0; cq < 2; ++cq) {
+                    Vec3 a{}, b{};
+                    vecComponent(a, axis) = lo[axis];
+                    vecComponent(b, axis) = hi[axis];
+                    vecComponent(a, p) = vecComponent(b, p) = cp ? hi[p] : lo[p];
+                    vecComponent(a, q) = vecComponent(b, q) = cq ? hi[q] : lo[q];
+                    if (t <= 0.0f) {
+                        addLine(a, b, ore.color);
+                        continue;
+                    }
+                    for (int sp = -1; sp <= 1; sp += 2) {
+                        for (int sq = -1; sq <= 1; sq += 2) {
+                            Vec3 a2 = a, b2 = b;
+                            vecComponent(a2, p) += sp * t; vecComponent(b2, p) += sp * t;
+                            vecComponent(a2, q) += sq * t; vecComponent(b2, q) += sq * t;
+                            addLine(a2, b2, ore.color);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    flush();
+}
+
 // BlockTessellator::tessellateInWorld(this, Tessellator&, const Block&, const BlockPos&, bool, bool)
 // This is where a block starts being drawn. If it is a hidden block and a glass
 // block is known, the glass block is drawn in its place, so the game itself
@@ -181,6 +402,7 @@ uint64_t blockInWorldDetour(void* a0, void* a1, const void* block, void* a3,
         const auto name = static_cast<const bedrocktools::sdk::Block*>(block)->fullNameView();
         if (!name.empty() && name.size() <= 256) {
             captureGlass(block, name);
+            if (g_oreHighlight.load(std::memory_order_relaxed)) recordOre(name, a3);
             if (shouldHide(name)) {
                 if (const void* glass = pickGlass()) {
                     static std::atomic_bool logged{false};
@@ -204,6 +426,7 @@ void faceDetour(void* tess, void* meshTess, const void* block, const void* posit
         const auto name = static_cast<const bedrocktools::sdk::Block*>(block)->fullNameView();
         if (!name.empty() && name.size() <= 256) {
             captureGlass(block, name);
+            if (g_oreHighlight.load(std::memory_order_relaxed)) recordOre(name, position);
             // A hidden block only gets here un-replaced while no glass is known
             // (or if the tessellateInWorld hook is missing): then it is skipped.
             if (shouldHide(name)) return;
@@ -281,6 +504,7 @@ void EagleEyeModule::syncActive() {
     const bool want = wantActive();
     if (g_enabled.exchange(want, std::memory_order_acq_rel) != want) {
         xlog(want ? "eagleeye ACTIVE" : "eagleeye inactive");
+        clearOres();  // re-filled while the chunks are rebuilt
         bedrocktools::core::terrain::requestRebuild();
     }
 }
@@ -314,6 +538,26 @@ void EagleEyeModule::updateButton() {
         })
         .registerButton();
     bedrocktools::launcher::setEagleEyeOverlayVisible(enabled && m_buttonRegistered);
+}
+
+void EagleEyeModule::loadConfig(const nlohmann::json& j) {
+    Module::loadConfig(j);
+    const bool wasOn = oreHighlight;
+    oreHighlight = j.value("oreHighlight", oreHighlight);
+    oreRange = std::clamp(j.value("oreRange", oreRange), 8, 200);
+    oreThickness = std::clamp(j.value("oreThickness", oreThickness), 0.0f, 20.0f);
+    g_oreHighlight.store(oreHighlight, std::memory_order_relaxed);
+    g_oreRange.store(oreRange, std::memory_order_relaxed);
+    g_oreThickness.store(oreThickness, std::memory_order_relaxed);
+    // Ores are only remembered while this is on, so chunks must be meshed again.
+    if (oreHighlight && !wasOn && g_enabled.load(std::memory_order_relaxed)) bedrocktools::core::terrain::requestRebuild();
+}
+
+void EagleEyeModule::saveConfig(nlohmann::json& j) {
+    Module::saveConfig(j);
+    j["oreHighlight"] = oreHighlight;
+    j["oreRange"] = oreRange;
+    j["oreThickness"] = oreThickness;
 }
 
 void EagleEyeModule::onMenuRegistered() {
@@ -394,6 +638,8 @@ void EagleEyeModule::onInit() {
 void EagleEyeModule::onEnable() {
     updateButton();
     if (!m_hooked) installHooks();
+    if (resolveDrawFunctions()) bedrocktools::core::worldrender::subscribe(bedrocktools::core::worldrender::Phase::After, renderOreOverlay);
+    else xlog("ore highlight: draw functions not found");
     syncActive();
     bedrocktools::launcher::setEagleEyeOverlayVisible(m_buttonRegistered);
 }
