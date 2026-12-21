@@ -106,7 +106,7 @@ bool shouldHide(std::string_view rawName) {
 // glass block near you once per game session). Until then hidden blocks simply
 // disappear (classic eagleeye); once glass is known they turn into glass instead.
 std::atomic<const void*> g_airBlock{nullptr};
-std::atomic<const void*> g_glassBlock{nullptr};     // minecraft:glass (preferred)
+std::atomic<const void*> g_glassBlock{nullptr};     // minecraft:black_stained_glass (preferred)
 std::atomic<const void*> g_glassFallback{nullptr};  // any other full glass block
 
 const void* pickGlass() {
@@ -115,7 +115,7 @@ const void* pickGlass() {
 }
 
 void captureGlass(const void* block, std::string_view name) {
-    if (name == "minecraft:glass") {
+    if (name == "minecraft:black_stained_glass") {
         if (g_glassBlock.exchange(block, std::memory_order_relaxed) != block) {
             xlog("glass block captured -> hidden blocks become glass");
             g_glassRebuildPending.store(true, std::memory_order_relaxed);
