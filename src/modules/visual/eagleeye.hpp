@@ -17,8 +17,8 @@ public:
     void saveConfig(nlohmann::json& j) override;
 
     bool oreHighlight = true;     // outline ores with coloured boxes
-    int oreRange = 48;            // blocks
-    float oreThickness = 3.0f;    // line thickness of the boxes
+    int oreMaxRange = 0;            // blocks, 0 = no limit
+    float oreLineThickness = 8.0f;  // thickness of the box lines
 
 private:
     bool m_hooked = false;

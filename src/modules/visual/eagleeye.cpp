@@ -13,6 +13,7 @@
 #include "launcher/OverlayBridge.hpp"
 #include <pl/ModMenu.hpp>
 
+#include <GLES3/gl3.h>
 #include <android/log.h>
 #include <algorithm>
 #include <array>
@@ -22,6 +23,7 @@
 #include <cstdio>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -176,8 +178,8 @@ void* genericGetBlockDetour(void* region, const BlockPosRaw& pos) {
 // easy to spot from far away.
 // ---------------------------------------------------------------------------
 std::atomic_bool g_oreHighlight{true};
-std::atomic_int g_oreRange{48};
-std::atomic<float> g_oreThickness{3.0f};
+std::atomic_int g_oreRange{0};  // 0 = no limit
+std::atomic<float> g_oreThickness{8.0f};
 
 struct OreEntry {
     int x, y, z;
@@ -186,7 +188,7 @@ struct OreEntry {
 std::mutex g_oreMutex;
 std::unordered_map<std::uint64_t, OreEntry> g_ores;
 constexpr std::size_t kMaxOres = 20000;
-constexpr std::size_t kMaxDrawnOres = 80;
+constexpr std::size_t kMaxDrawnOres = 200;
 constexpr std::size_t kLinesPerBatch = 512;
 
 std::uint64_t orePackKey(int x, int y, int z) {
@@ -275,8 +277,9 @@ void renderOreOverlay(void* levelRenderer, void* screenContext) {
     if (!material) return;
 
     // The nearest ores within range.
-    const float range = static_cast<float>(g_oreRange.load(std::memory_order_relaxed));
-    const float rangeSq = range * range;
+    const int rangeSetting = g_oreRange.load(std::memory_order_relaxed);
+    const float rangeSq = rangeSetting > 0 ? static_cast<float>(rangeSetting) * static_cast<float>(rangeSetting)
+                                           : std::numeric_limits<float>::max();
     struct Near { float distSq; OreEntry ore; };
     std::vector<Near> nearby;
     {
@@ -316,6 +319,22 @@ void renderOreOverlay(void* levelRenderer, void* screenContext) {
     bedrocktools::core::ScopedShaderColor shaderColor(screenContext);
     if (!shaderColor) return;
 
+    // Wider hardware lines where the GPU supports them (many phones clamp to 1px,
+    // so the parallel-line beams below do the real work).
+    struct LineWidthGuard {
+        GLfloat saved = 1.0f;
+        bool changed = false;
+        explicit LineWidthGuard(float wanted) {
+            GLfloat range[2] = {1.0f, 1.0f};
+            glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, range);
+            glGetFloatv(GL_LINE_WIDTH, &saved);
+            const float width = std::clamp(wanted, 1.0f, std::max(1.0f, range[1]));
+            if (width != saved) { glLineWidth(width); changed = true; }
+            glGetError();  // never leave an error behind for the game
+        }
+        ~LineWidthGuard() { if (changed) glLineWidth(saved); }
+    } lineWidthGuard(g_oreThickness.load(std::memory_order_relaxed) * 0.75f);
+
     using bedrocktools::sdk::Vec3;
     struct Line { Vec3 first; Vec3 second; std::uint32_t color; };
     std::array<Line, kLinesPerBatch> lines;
@@ -348,10 +367,16 @@ void renderOreOverlay(void* levelRenderer, void* screenContext) {
     for (const auto& entry : nearby) {
         const OreEntry& ore = entry.ore;
         if (!ore.color) continue;
-        // Thickness grows a little with distance so far ores stay visible. Each box
-        // edge is drawn as 4 parallel lines around the real edge (a thick beam).
+        // Thickness grows with distance so far ores stay visible. Each box edge is
+        // drawn as a bundle of parallel lines around the real edge (a thick beam):
+        // 3x3 lines for close ores, 2x2 for far ones.
         const float dist = std::sqrt(entry.distSq);
-        const float t = thickness <= 0.0f ? 0.0f : std::min(0.14f, thickness * 0.008f * (1.0f + dist / 12.0f));
+        const float t = thickness <= 0.0f ? 0.0f : std::min(0.30f, thickness * 0.012f * (1.0f + dist / 10.0f));
+        const bool denseBeam = dist < 30.0f;
+        const float offsets3[3] = {-t, 0.0f, t};
+        const float offsets2[2] = {-t, t};
+        const float* offsets = denseBeam ? offsets3 : offsets2;
+        const int offsetCount = denseBeam ? 3 : 2;
         constexpr float pad = 0.002f;
         const float lo[3] = {ore.x - pad, ore.y - pad, ore.z - pad};
         const float hi[3] = {ore.x + 1.0f + pad, ore.y + 1.0f + pad, ore.z + 1.0f + pad};
@@ -368,11 +393,11 @@ void renderOreOverlay(void* levelRenderer, void* screenContext) {
                         addLine(a, b, ore.color);
                         continue;
                     }
-                    for (int sp = -1; sp <= 1; sp += 2) {
-                        for (int sq = -1; sq <= 1; sq += 2) {
+                    for (int ip = 0; ip < offsetCount; ++ip) {
+                        for (int iq = 0; iq < offsetCount; ++iq) {
                             Vec3 a2 = a, b2 = b;
-                            vecComponent(a2, p) += sp * t; vecComponent(b2, p) += sp * t;
-                            vecComponent(a2, q) += sq * t; vecComponent(b2, q) += sq * t;
+                            vecComponent(a2, p) += offsets[ip]; vecComponent(b2, p) += offsets[ip];
+                            vecComponent(a2, q) += offsets[iq]; vecComponent(b2, q) += offsets[iq];
                             addLine(a2, b2, ore.color);
                         }
                     }
@@ -544,11 +569,11 @@ void EagleEyeModule::loadConfig(const nlohmann::json& j) {
     Module::loadConfig(j);
     const bool wasOn = oreHighlight;
     oreHighlight = j.value("oreHighlight", oreHighlight);
-    oreRange = std::clamp(j.value("oreRange", oreRange), 8, 200);
-    oreThickness = std::clamp(j.value("oreThickness", oreThickness), 0.0f, 20.0f);
+    oreMaxRange = std::clamp(j.value("oreMaxRange", oreMaxRange), 0, 200);
+    oreLineThickness = std::clamp(j.value("oreLineThickness", oreLineThickness), 0.0f, 20.0f);
     g_oreHighlight.store(oreHighlight, std::memory_order_relaxed);
-    g_oreRange.store(oreRange, std::memory_order_relaxed);
-    g_oreThickness.store(oreThickness, std::memory_order_relaxed);
+    g_oreRange.store(oreMaxRange, std::memory_order_relaxed);
+    g_oreThickness.store(oreLineThickness, std::memory_order_relaxed);
     // Ores are only remembered while this is on, so chunks must be meshed again.
     if (oreHighlight && !wasOn && g_enabled.load(std::memory_order_relaxed)) bedrocktools::core::terrain::requestRebuild();
 }
@@ -556,8 +581,8 @@ void EagleEyeModule::loadConfig(const nlohmann::json& j) {
 void EagleEyeModule::saveConfig(nlohmann::json& j) {
     Module::saveConfig(j);
     j["oreHighlight"] = oreHighlight;
-    j["oreRange"] = oreRange;
-    j["oreThickness"] = oreThickness;
+    j["oreMaxRange"] = oreMaxRange;  // 0 = no limit
+    j["oreLineThickness"] = oreLineThickness;
 }
 
 void EagleEyeModule::onMenuRegistered() {
