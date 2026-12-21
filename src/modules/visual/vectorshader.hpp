@@ -26,5 +26,5 @@ private:
     std::atomic<float> m_glowG{1.0f};
     std::atomic<float> m_glowB{0.35f};
     std::atomic<float> m_scanlineStrength{0.25f};  // 0 = off, 1 = heavy CRT scan bands
-    std::atomic<float> m_backgroundMix{0.12f};     // 0 = pure black behind the lines, 1 = full original scene
+    std::atomic<float> m_backgroundMix{0.35f};     // 0 = pure black behind the lines, 1 = full original scene
 };

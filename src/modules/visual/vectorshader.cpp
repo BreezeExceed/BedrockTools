@@ -51,6 +51,8 @@ struct GlState {
     std::array<GLint, 4> viewport{};
     std::array<GLboolean, 4> colorMask{};
     GLint texture0 = 0;
+    GLint sampler0 = 0;
+    GLint unpackBuffer = 0;
     std::array<GLboolean, 6> capabilities{};
     static constexpr std::array<GLenum, 6> names{
         GL_BLEND, GL_DEPTH_TEST, GL_STENCIL_TEST, GL_CULL_FACE, GL_SCISSOR_TEST, GL_RASTERIZER_DISCARD};
@@ -66,6 +68,8 @@ struct GlState {
         for (std::size_t index = 0; index < names.size(); ++index) capabilities[index] = glIsEnabled(names[index]);
         glActiveTexture(GL_TEXTURE0);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture0);
+        glGetIntegerv(GL_SAMPLER_BINDING, &sampler0);
+        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpackBuffer);
         glActiveTexture(activeTexture);
     }
 
@@ -76,6 +80,8 @@ struct GlState {
         glBindVertexArray(vertexArray);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, texture0);
+        glBindSampler(0, sampler0);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpackBuffer);
         glActiveTexture(activeTexture);
         glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
         glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
@@ -87,6 +93,7 @@ struct GlState {
         for (auto capability : names) glDisable(capability);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glBindVertexArray(vao);
+        glBindSampler(0, 0);  // the game's sampler can make our texture read as black
     }
 };
 
@@ -133,7 +140,7 @@ void main() {
     float edge = clamp(sqrt(gx * gx + gy * gy) * edgeStrength, 0.0, 1.0);
 
     vec3 original = texture(scene, uv).rgb;
-    vec3 background = original * (0.08 + 0.12 * backgroundMix);
+    vec3 background = original * backgroundMix;
     vec3 lines = glowColor * edge;
 
     float scan = 0.65 + 0.35 * sin(uv.y * sceneSize.y * 3.14159265 + time * 4.0);
@@ -208,7 +215,7 @@ void clearHook(GLbitfield mask) {
 
 void clearBufferFvHook(GLenum buffer, GLint drawBuffer, const GLfloat* values) {
     if (instance && !processing && drawBuffer == 0)
-        instance->beforeClear(buffer == GL_COLOR ? GL_COLOR_BUFFER_BIT : 0);
+        instance->beforeClear(buffer == GL_DEPTH ? GL_DEPTH_BUFFER_BIT : buffer == GL_COLOR ? GL_COLOR_BUFFER_BIT : 0);
     if (clearBufferFvOriginal) clearBufferFvOriginal(buffer, drawBuffer, values);
 }
 
@@ -372,6 +379,15 @@ void VectorShaderModule::beforeClear(unsigned int mask) {
     if ((colorClear || !sameSurface) &&
         (!eglQuerySurface(display, surface, EGL_WIDTH, &width) || !eglQuerySurface(display, surface, EGL_HEIGHT, &height))) return;
     if (viewport[0] != 0 || viewport[1] != 0 || viewport[2] != width || viewport[3] != height || width < 64 || height < 64) return;
+    // Same guards as Motion Blur: skip partial (scissored) clears and targets without depth.
+    if (glIsEnabled(GL_SCISSOR_TEST)) {
+        GLint scissor[4]{};
+        glGetIntegerv(GL_SCISSOR_BOX, scissor);
+        if (scissor[0] > 0 || scissor[1] > 0 || scissor[0] + scissor[2] < width || scissor[1] + scissor[3] < height) return;
+    }
+    GLint depthBits = 0;
+    glGetIntegerv(GL_DEPTH_BITS, &depthBits);
+    if (depthBits == 0) return;
 
     if (!sameSurface) {
         if (state.context == context) state.release();
