@@ -8,6 +8,7 @@
 #include <bedrocktools/sdk/Memory.hpp>
 #include <bedrocktools/sdk/Types.hpp>
 #include <bedrocktools/sdk/render/Block.hpp>
+#include <bedrocktools/sdk/world/BlockSource.hpp>
 #include <bedrocktools/memory/Signatures.hpp>
 #include "core/Runtime.hpp"
 #include "launcher/OverlayBridge.hpp"
@@ -136,7 +137,10 @@ void captureGlass(const void* block, std::string_view name) {
 // like glass (or air before glass is known) to their neighbours, so ores next
 // to hidden stone still get their faces drawn, and glass never draws faces
 // against other glass.
-const void* filterBlock(const void* block, bool meshThreadOnly) {
+std::atomic<const void*> g_waterBlock{nullptr};
+std::atomic<const void*> g_redGlassBlock{nullptr};
+
+const void* filterBlock(void* region, const void* block, bool meshThreadOnly) {
     if (!block || !g_enabled.load(std::memory_order_relaxed)) return block;
     if (meshThreadOnly && !bedrocktools::core::terrain::current()) return block;
 
@@ -147,6 +151,19 @@ const void* filterBlock(const void* block, bool meshThreadOnly) {
         return block;
     }
     captureGlass(block, name);
+    // Captured in any dimension, because the Nether has no water to capture.
+    if (name == "minecraft:water") g_waterBlock.store(block, std::memory_order_relaxed);
+
+    if (name == "minecraft:red_stained_glass") g_redGlassBlock.store(block, std::memory_order_relaxed);
+
+    const bool lava = name == "minecraft:lava" || name == "minecraft:flowing_lava";
+    const bool fire = name == "minecraft:fire" || name == "minecraft:soul_fire";
+    // Visual only, Nether (dimension 1) only.
+    if ((lava || fire) && region &&
+        static_cast<bedrocktools::sdk::BlockSource*>(region)->dimensionId() == 1) {
+        const void* swap = (lava ? g_waterBlock : g_redGlassBlock).load(std::memory_order_relaxed);
+        return swap ? swap : block;
+    }
     if (!shouldHide(name)) return block;
     if (const void* glass = pickGlass()) return glass;
     const void* air = g_airBlock.load(std::memory_order_relaxed);
@@ -156,7 +173,7 @@ const void* filterBlock(const void* block, bool meshThreadOnly) {
 const void* getBlockForTessellationDetour(void* region, const BlockPosRaw* pos, int32_t layer) {
     const void* block = g_getBlockOriginal ? g_getBlockOriginal(region, pos, layer) : nullptr;
     if (!g_getBlockLogged.exchange(true, std::memory_order_relaxed)) xlog("getBlockForTessellation hook is being called");
-    return filterBlock(block, false);
+    return filterBlock(region, block, false);
 }
 
 // Generic BlockSource::getBlock. Only altered while a chunk mesh is being
@@ -169,7 +186,7 @@ std::atomic_bool g_genericLogged{false};
 void* genericGetBlockDetour(void* region, const BlockPosRaw& pos) {
     void* block = g_genericGetBlockOriginal ? g_genericGetBlockOriginal(region, pos) : nullptr;
     if (!g_genericLogged.exchange(true, std::memory_order_relaxed)) xlog("generic getBlock hook is being called");
-    return const_cast<void*>(filterBlock(block, true));
+    return const_cast<void*>(filterBlock(region, block, true));
 }
 
 // ---------------------------------------------------------------------------
