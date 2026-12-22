@@ -106,7 +106,7 @@ bool shouldHide(std::string_view rawName) {
 // glass block near you once per game session). Until then hidden blocks simply
 // disappear (classic eagleeye); once glass is known they turn into glass instead.
 std::atomic<const void*> g_airBlock{nullptr};
-std::atomic<const void*> g_glassBlock{nullptr};     // minecraft:black_stained_glass (preferred)
+std::atomic<const void*> g_glassBlock{nullptr};     // minecraft:purple_stained_glass (preferred)
 std::atomic<const void*> g_glassFallback{nullptr};  // any other full glass block
 
 const void* pickGlass() {
@@ -115,7 +115,7 @@ const void* pickGlass() {
 }
 
 void captureGlass(const void* block, std::string_view name) {
-    if (name == "minecraft:black_stained_glass") {
+    if (name == "minecraft:purple_stained_glass") {
         if (g_glassBlock.exchange(block, std::memory_order_relaxed) != block) {
             xlog("glass block captured -> hidden blocks become glass");
             g_glassRebuildPending.store(true, std::memory_order_relaxed);
@@ -136,8 +136,6 @@ void captureGlass(const void* block, std::string_view name) {
 // like glass (or air before glass is known) to their neighbours, so ores next
 // to hidden stone still get their faces drawn, and glass never draws faces
 // against other glass.
-std::atomic<const void*> g_webBlock{nullptr};
-
 const void* filterBlock(const void* block, bool meshThreadOnly) {
     if (!block || !g_enabled.load(std::memory_order_relaxed)) return block;
     if (meshThreadOnly && !bedrocktools::core::terrain::current()) return block;
@@ -149,14 +147,6 @@ const void* filterBlock(const void* block, bool meshThreadOnly) {
         return block;
     }
     captureGlass(block, name);
-    // Visual only, every dimension: fire looks like cobweb once one has been seen.
-    if (name == "minecraft:web" && g_webBlock.exchange(block, std::memory_order_relaxed) != block) {
-        g_glassRebuildPending.store(true, std::memory_order_relaxed);
-    }
-    if (name == "minecraft:fire" || name == "minecraft:soul_fire") {
-        const void* web = g_webBlock.load(std::memory_order_relaxed);
-        return web ? web : block;
-    }
     if (!shouldHide(name)) return block;
     if (const void* glass = pickGlass()) return glass;
     const void* air = g_airBlock.load(std::memory_order_relaxed);
